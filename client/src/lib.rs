@@ -22,6 +22,23 @@ const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(not(target_os = "windows"))]
 const TCP_KEEPALIVE_RETRIES: u32 = 5;
 
+/// How long a single connection attempt to the tunnel server may take.
+///
+/// Without a bound, connecting through an uplink that silently drops packets
+/// sits in the kernel's SYN retry budget for over two minutes. Since only a
+/// connect *error* counts as downtime, [`RoundHealth`] cannot even begin
+/// measuring toward re-registration until the attempt finally gives up.
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a request for an endpoint may take.
+///
+/// `reqwest` applies no timeout of its own, so a server that accepts the
+/// connection and then stops answering — a captive portal, a half-dead uplink —
+/// would park the supervisor here indefinitely with the tunnel down and no
+/// further attempts being made. Generous enough to cover DNS, a TLS handshake
+/// and the server binding a listener before it replies.
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Half-width of the reconnect jitter, in percent: a delay lands in [80 %, 120 %] of the
 /// exponential value, so a pool of connections that failed together does not retry in lockstep.
 const RECONNECT_JITTER_PERCENT: u64 = 20;
@@ -562,10 +579,15 @@ async fn tunnel_one_connection(
     // A successful connect proves nothing on its own: the server may hand back a socket it
     // is about to drop. Only the outcome of the connection moves health. Pacing is decided
     // by the caller, which owns the per-task backoff state — this function never sleeps.
-    let remote_stream = match TcpStream::connect(format!("{server_host}:{server_port}")).await {
+    let addr = format!("{server_host}:{server_port}");
+    let connected = match timeout(REMOTE_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+        Ok(res) => res.map_err(|err| format!("{err:?}")),
+        Err(_) => Err(format!("timed out after {REMOTE_CONNECT_TIMEOUT:?}")),
+    };
+    let remote_stream = match connected {
         Ok(stream) => stream,
         Err(err) => {
-            log::error!("Remote connect failed: {:?}", err);
+            log::error!("Remote connect failed: {}", err);
             return health.record_outcome(&ConnOutcome::RemoteConnectFailed);
         }
     };
@@ -737,7 +759,15 @@ async fn get_tunnel_endpoint(
     }
     log::info!("Request for assign domain: {}", uri);
 
-    let resp = reqwest::get(uri).await?.json::<ProxyResponse>().await?;
+    let client = reqwest::Client::builder()
+        .timeout(API_REQUEST_TIMEOUT)
+        .build()?;
+    let resp = client
+        .get(uri)
+        .send()
+        .await?
+        .json::<ProxyResponse>()
+        .await?;
     log::info!("Response from server: {:#?}", resp);
 
     let parts = resp.url.split("//").collect::<Vec<&str>>();
