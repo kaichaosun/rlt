@@ -136,7 +136,7 @@ async fn local_service_restart_is_served_again() {
     );
 
     // Kill the tunneled service. What the tunnel answers while it is down is not
-    // asserted here — phase 1 covers the 502 — because pinning it down would make
+    // asserted here — `proxy_half_close.rs` covers the 502 — because pinning it down would make
     // this test brittle for no extra coverage.
     first.abort();
     sleep(Duration::from_millis(300)).await;

@@ -80,8 +80,8 @@ const HALF_CLOSE_GRACE: Duration = Duration::from_secs(10);
 /// Modelled as an explicit outcome rather than `Result<()>` because the interesting
 /// cases are not errors: a remote that closes a pooled socket it no longer needs, and
 /// a local service that is momentarily down, are both normal states of a tunnel. Only
-/// genuine I/O failures stay in `Err`. Phase 2 maps these variants onto `RoundHealth`,
-/// which is why the distinction between a remote-side and a local-side failure has to
+/// genuine I/O failures stay in `Err`. `RoundHealth::record_outcome` maps these variants
+/// onto endpoint health, which is why the distinction between a remote-side and a local-side failure has to
 /// survive all the way up to the caller.
 #[derive(Debug)]
 enum ConnOutcome {
@@ -90,7 +90,7 @@ enum ConnOutcome {
     Served { bytes: u64 },
     /// The remote closed (FIN / RST / keepalive timeout) before sending a single
     /// request byte. `lifetime` is measured from the moment the socket entered
-    /// `proxy_through` until the read returned 0; phase 2 compares it against
+    /// `proxy_through` until the read returned 0; `record_outcome` compares it against
     /// `IDLE_CLOSE_MIN_LIFETIME` to tell "server went away" from routine pool churn.
     RemoteClosedIdle { lifetime: Duration },
     /// A request arrived but the local service refused the connection. Note this is a
@@ -960,8 +960,7 @@ mod tests {
         assert!(down < Duration::from_millis(200), "downtime was {down:?}");
     }
 
-    // A refused TCP connect is the classic "the listener is gone" signal and is the one
-    // case that already worked before phase 2; it must keep working.
+    // A refused TCP connect is the classic "the listener is gone" signal.
     #[tokio::test]
     async fn remote_connect_failure_counts_against_the_endpoint() {
         let (tx, mut rx) = mpsc::channel(1);
