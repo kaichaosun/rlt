@@ -70,12 +70,11 @@ fn free_port() -> u16 {
 // against a real localtunnel-server rather than a mock: restart the tunneled
 // service and the public URL must serve it again.
 //
-// This test is green on f86f32b too — the simple case already worked there. It
-// exists because phases 1-3 rewrote the whole connection path (lazy local
-// connect, half-close handling, reconnect backoff) and none of that is allowed
-// to break the one scenario the issue actually reports. It runs on the shipped
-// defaults on purpose: `reconnect_base_delay` and `reconnect_max_delay` are left
-// `None` so the measured recovery is the one a real user gets.
+// The connection path it exercises (lazy local connect, half-close handling,
+// reconnect backoff) must not break the one scenario the issue reports. It runs
+// on the shipped defaults on purpose: `reconnect_base_delay` and
+// `reconnect_max_delay` are left `None` so the measured recovery is the one a
+// real user gets.
 //
 // The server runs on its own thread with its own runtime because
 // `actix_web::HttpServer` is not `Send`, so `tokio::spawn` will not take it.
@@ -95,6 +94,7 @@ async fn local_service_restart_is_served_again() {
                 max_sockets: 10,
                 proxy_port,
                 require_auth: false,
+                bind: std::net::IpAddr::from([127, 0, 0, 1]),
             })
             .await;
         });
@@ -136,8 +136,8 @@ async fn local_service_restart_is_served_again() {
     );
 
     // Kill the tunneled service. What the tunnel answers while it is down is not
-    // asserted here — `proxy_half_close.rs` covers the 502 — because pinning it down would make
-    // this test brittle for no extra coverage.
+    // asserted here — `proxy_half_close.rs` covers the 502 — because pinning it
+    // down would make this test brittle for no extra coverage.
     first.abort();
     sleep(Duration::from_millis(300)).await;
     println!("while down: {}", proxy_get(proxy_port, &host).await);
