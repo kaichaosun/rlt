@@ -29,3 +29,9 @@ thiserror = "1.0"
 async-trait = "0.1"
 regex = "1.7.0"
 socket2 = { workspace = true }
+tokio-rustls = { version = "0.25", default-features = false, features = ["ring"] }
+ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+localtunnel-client = { path = "../client" }
