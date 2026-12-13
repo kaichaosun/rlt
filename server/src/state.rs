@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io,
+    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,14 +37,16 @@ pub struct ClientManager {
     pub clients: HashMap<String, Arc<Mutex<Client>>>,
     pub _tunnels: u16,
     pub default_max_sockets: u8,
+    pub tunnel_ports: Option<RangeInclusive<u16>>,
 }
 
 impl ClientManager {
-    pub fn new(max_sockets: u8) -> Self {
+    pub fn new(max_sockets: u8, tunnel_ports: Option<RangeInclusive<u16>>) -> Self {
         ClientManager {
             clients: HashMap::new(),
             _tunnels: 0,
             default_max_sockets: max_sockets,
+            tunnel_ports,
         }
     }
 
@@ -52,7 +55,7 @@ impl ClientManager {
         self.clients.insert(url, client.clone());
 
         let mut client = client.lock().await;
-        client.listen().await
+        client.listen(self.tunnel_ports.clone()).await
     }
 
     /// clean up old unused clients
@@ -93,11 +96,8 @@ impl Client {
         }
     }
 
-    pub async fn listen(&mut self) -> io::Result<u16> {
-        // Always all interfaces, whatever `ServerConfig::bind` says: this is
-        // the port the tunnel client dials in on, so it has to be reachable
-        // from wherever that client runs.
-        let listener = TcpListener::bind("0.0.0.0:0").await?;
+    pub async fn listen(&mut self, ports: Option<RangeInclusive<u16>>) -> io::Result<u16> {
+        let listener = bind_tunnel_port(ports).await?;
         let port = listener.local_addr()?.port();
         self.port = Some(port);
 
@@ -202,6 +202,24 @@ impl Drop for Client {
     }
 }
 
+/// Always binds all interfaces, whatever `ServerConfig::bind` says: this is
+/// the port the tunnel client dials in on, so it has to be reachable from
+/// wherever that client runs.
+async fn bind_tunnel_port(ports: Option<RangeInclusive<u16>>) -> io::Result<TcpListener> {
+    let Some(ports) = ports else {
+        return TcpListener::bind("0.0.0.0:0").await;
+    };
+    for port in ports {
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)).await {
+            return Ok(listener);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no free port left in the tunnel port range",
+    ))
+}
+
 async fn socket_is_writable(socket: &TcpStream) -> bool {
     socket
         .ready(Interest::WRITABLE)
@@ -209,4 +227,25 @@ async fn socket_is_writable(socket: &TcpStream) -> bool {
         // `is_write_closed` is set to `true` when keepalive times out
         .map(|ready| !ready.is_write_closed())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tunnel_port_is_taken_from_the_range() {
+        let port = TcpListener::bind("0.0.0.0:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let listener = bind_tunnel_port(Some(port..=port)).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+
+        let err = bind_tunnel_port(Some(port..=port)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
 }

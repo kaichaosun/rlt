@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, ops::RangeInclusive};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -64,6 +64,10 @@ enum Command {
         /// is where tunnel clients connect.
         #[clap(long, default_value = "0.0.0.0")]
         bind: IpAddr,
+        /// Port range for tunnel client connections, e.g. 4000-4099. One
+        /// port per tunnel. Any free port is used if not set.
+        #[clap(long, value_parser = parse_port_range)]
+        tunnel_ports: Option<RangeInclusive<u16>>,
     },
 }
 
@@ -108,6 +112,7 @@ async fn main() -> Result<()> {
             proxy_port,
             require_auth,
             bind,
+            tunnel_ports,
         } => {
             let config = ServerConfig {
                 domain,
@@ -117,10 +122,23 @@ async fn main() -> Result<()> {
                 proxy_port,
                 require_auth,
                 bind,
+                tunnel_ports,
             };
             start(config).await?;
         }
     }
 
     Ok(())
+}
+
+fn parse_port_range(value: &str) -> Result<RangeInclusive<u16>, String> {
+    let (start, end) = value
+        .split_once('-')
+        .ok_or("expected a range like 4000-4099")?;
+    let start: u16 = start.parse().map_err(|err| format!("{err}"))?;
+    let end: u16 = end.parse().map_err(|err| format!("{err}"))?;
+    if start == 0 || start > end {
+        return Err("expected a range like 4000-4099".to_string());
+    }
+    Ok(start..=end)
 }

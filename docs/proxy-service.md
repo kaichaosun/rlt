@@ -39,6 +39,21 @@ Install libssl,
 sudo apt install libssl-dev
 ```
 
+## Run localtunnel with Docker
+
+Each tunnel gets its own port that the client connects to. Pass `--tunnel-ports`
+so these ports come from a fixed range that can be published from the container.
+The range size is the maximum number of tunnels at once.
+
+Edit the domain in `docker-compose.yml`, then start it,
+
+```shell
+docker compose up -d
+```
+
+Ports 3000 and 3001 take the place of `--port` and `--proxy-port` in the Caddy
+config below. Open the tunnel port range in the firewall.
+
 ## Run localtunnel with systemd
 
 Add a systemd service `/etc/systemd/system/localtunnel.service` with following content,
