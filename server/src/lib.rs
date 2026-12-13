@@ -20,7 +20,7 @@ use tokio::{net::TcpListener, sync::Mutex, time::timeout};
 use crate::api::{api_status, request_endpoint};
 use crate::config::Config;
 use crate::proxy::proxy_handler;
-use crate::state::{ClientManager, State};
+use crate::state::{tunnel_tls, ClientManager, State};
 
 mod api;
 mod auth;
@@ -77,13 +77,15 @@ pub async fn start(config: ServerConfig) -> Result<()> {
         require_auth
     );
 
-    let manager = Arc::new(Mutex::new(ClientManager::new(max_sockets)));
+    let (tls, cert_fingerprint) = tunnel_tls()?;
+    let manager = Arc::new(Mutex::new(ClientManager::new(max_sockets, tls)));
     let api_state = web::Data::new(State {
         manager: manager.clone(),
         max_sockets,
         require_auth,
         secure,
         domain,
+        cert_fingerprint,
     });
 
     let proxy_addr = SocketAddr::new(bind, proxy_port);

@@ -1,17 +1,32 @@
+use std::fmt;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io;
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 pub use tokio::sync::broadcast;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, timeout, Duration};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{
+    ring::default_provider, verify_tls12_signature, verify_tls13_signature,
+    WebPkiSupportedAlgorithms,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{
+    version::TLS13, CertificateError, ClientConfig as TlsConfig, DigitallySignedStruct,
+    SignatureScheme,
+};
+use tokio_rustls::TlsConnector;
 
 pub const PROXY_SERVER: &str = "https://your-domain.com";
 pub const LOCAL_HOST: &str = "127.0.0.1";
@@ -39,6 +54,9 @@ const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// and the server binding a listener before it replies.
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the TLS handshake with the tunnel server and its token check may take.
+const TUNNEL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default for [`ClientConfig::reregister_after`]: how long the remote endpoint
 /// must be *continuously* unreachable before we re-register. Time-based rather
 /// than failure-count based, so the trigger is independent of how many
@@ -53,6 +71,8 @@ struct ProxyResponse {
     port: u16,
     max_conn_count: u8,
     url: String,
+    cert_fingerprint: String,
+    token: Token,
 }
 
 /// The server detail for client to connect
@@ -62,6 +82,20 @@ pub struct TunnelServerInfo {
     pub port: u16,
     pub max_conn_count: u8,
     pub url: String,
+    /// SHA-256 of the certificate the tunnel port must present, hex encoded.
+    pub cert_fingerprint: String,
+    token: Token,
+}
+
+/// Secret the tunnel port expects first on every connection.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[hidden]")
+    }
 }
 
 pub struct ClientConfig {
@@ -269,6 +303,14 @@ fn start_tunnel_connections(
 ) {
     let server_host = server.host.clone();
     let server_port = server.port;
+    let token = server.token.clone();
+    let connector = match tunnel_connector(&server.cert_fingerprint) {
+        Ok(connector) => connector,
+        Err(err) => {
+            log::error!("Failed to set up TLS for the tunnel: {:?}", err);
+            return;
+        }
+    };
     let local_host = local_host.unwrap_or_else(|| LOCAL_HOST.to_string());
 
     let count = std::cmp::min(server.max_conn_count, max_conn);
@@ -289,6 +331,8 @@ fn start_tunnel_connections(
                         },
                     };
                     let server_host = server_host.clone();
+                    let connector = connector.clone();
+                    let token = token.clone();
                     let local_host = local_host.clone();
                     let health = health.clone();
                     let mut shutdown_receiver = shutdown_signal.subscribe();
@@ -297,6 +341,7 @@ fn start_tunnel_connections(
                         tokio::select! {
                             _ = tunnel_one_connection(
                                 &server_host, server_port,
+                                &connector, &token,
                                 &local_host, local_port,
                                 &health,
                             ) => {}
@@ -320,24 +365,22 @@ fn start_tunnel_connections(
 async fn tunnel_one_connection(
     server_host: &str,
     server_port: u16,
+    connector: &TlsConnector,
+    token: &Token,
     local_host: &str,
     local_port: u16,
     health: &RoundHealth,
 ) {
     log::debug!("Connecting to remote: {}:{}", server_host, server_port);
     let addr = format!("{server_host}:{server_port}");
-    let connected = match timeout(REMOTE_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
-        Ok(res) => res.map_err(|err| format!("{err:?}")),
-        Err(_) => Err(format!("timed out after {REMOTE_CONNECT_TIMEOUT:?}")),
-    };
-    let remote_stream = match connected {
+    let remote_stream = match connect_remote(&addr, connector, token).await {
         Ok(stream) => {
             health.record_success();
             stream
         }
         Err(err) => {
             let down_for = health.record_failure();
-            log::error!("Remote connect failed (down for {:?}): {}", down_for, err);
+            log::error!("Remote connect failed (down for {:?}): {:?}", down_for, err);
             sleep(Duration::from_secs(10)).await;
             return;
         }
@@ -356,24 +399,128 @@ async fn tunnel_one_connection(
     }
 }
 
-async fn proxy_through(
-    mut remote_stream: TcpStream,
-    local_host: &str,
-    local_port: u16,
-) -> Result<()> {
-    log::debug!("Connecting to local: {}:{}", local_host, local_port);
-    let mut local_stream = TcpStream::connect(format!("{local_host}:{local_port}")).await?;
+async fn connect_remote(
+    addr: &str,
+    connector: &TlsConnector,
+    token: &Token,
+) -> Result<TlsStream<TcpStream>> {
+    let stream = timeout(REMOTE_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("timed out after {REMOTE_CONNECT_TIMEOUT:?}"))??;
 
     let ka = TcpKeepalive::new()
         .with_time(TCP_KEEPALIVE_TIME)
         .with_interval(TCP_KEEPALIVE_INTERVAL);
     #[cfg(not(target_os = "windows"))]
     let ka = ka.with_retries(TCP_KEEPALIVE_RETRIES);
-    let sf = SockRef::from(&remote_stream);
-    sf.set_tcp_keepalive(&ka)?;
+    SockRef::from(&stream).set_tcp_keepalive(&ka)?;
+
+    timeout(
+        TUNNEL_HANDSHAKE_TIMEOUT,
+        secure_tunnel(stream, connector, token),
+    )
+    .await
+    .context("tunnel handshake timed out")?
+}
+
+async fn proxy_through(
+    mut remote_stream: TlsStream<TcpStream>,
+    local_host: &str,
+    local_port: u16,
+) -> Result<()> {
+    log::debug!("Connecting to local: {}:{}", local_host, local_port);
+    let mut local_stream = TcpStream::connect(format!("{local_host}:{local_port}")).await?;
 
     io::copy_bidirectional(&mut remote_stream, &mut local_stream).await?;
     Ok(())
+}
+
+/// Runs TLS over the tunnel connection, sends the token and waits for the
+/// server to accept it with one byte.
+async fn secure_tunnel(
+    stream: TcpStream,
+    connector: &TlsConnector,
+    token: &Token,
+) -> Result<TlsStream<TcpStream>> {
+    let name = ServerName::try_from("localtunnel")?;
+    let mut stream = connector.connect(name, stream).await?;
+    stream.write_all(token.0.as_bytes()).await?;
+    stream.flush().await?;
+    let mut ack = [0u8; 1];
+    stream
+        .read_exact(&mut ack)
+        .await
+        .context("tunnel server rejected the connection")?;
+    Ok(stream)
+}
+
+fn tunnel_connector(cert_fingerprint: &str) -> Result<TlsConnector> {
+    let provider = Arc::new(default_provider());
+    let verifier = PinnedCertificate {
+        fingerprint: cert_fingerprint.to_string(),
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let config = TlsConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// Accepts only the self-signed certificate whose SHA-256 the server sent in
+/// the registration response.
+#[derive(Debug)]
+struct PinnedCertificate {
+    fingerprint: String,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+        if sha256_hex(end_entity) == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 async fn get_tunnel_endpoint(
@@ -412,6 +559,8 @@ async fn get_tunnel_endpoint(
         port: resp.port,
         max_conn_count: resp.max_conn_count,
         url: resp.url,
+        cert_fingerprint: resp.cert_fingerprint,
+        token: resp.token,
     };
 
     Ok(tunnel_info)

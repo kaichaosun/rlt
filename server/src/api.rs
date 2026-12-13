@@ -65,16 +65,18 @@ pub async fn request_endpoint(
 
     let mut manager = state.manager.lock().await;
     match manager.put(endpoint.to_string()).await {
-        Ok(port) => {
+        Ok((port, token)) => {
             let schema = if state.secure { "https" } else { "http" };
             let info = ProxyInfo {
                 id: endpoint.to_string(),
                 port,
                 max_conn_count: state.max_sockets,
                 url: format!("{}://{}.{}", schema, endpoint, state.domain),
+                cert_fingerprint: state.cert_fingerprint.clone(),
+                token,
             };
 
-            log::debug!("Proxy info, {:?}", info);
+            log::debug!("Proxy endpoint {} on port {}", info.id, info.port);
             HttpResponse::Ok().json(info)
         }
         Err(e) => {
@@ -107,6 +109,8 @@ struct ProxyInfo {
     port: u16,
     max_conn_count: u8,
     url: String,
+    cert_fingerprint: String,
+    token: String,
 }
 
 #[cfg(test)]

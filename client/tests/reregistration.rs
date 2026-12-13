@@ -24,7 +24,7 @@ async fn mock_api_server(listener: TcpListener, endpoint_port: Arc<AtomicU16>) {
 
         let port = endpoint_port.load(Ordering::Relaxed);
         let body = format!(
-            r#"{{"id":"test","port":{port},"max_conn_count":10,"url":"http://test.127.0.0.1:{port}"}}"#,
+            r#"{{"id":"test","port":{port},"max_conn_count":10,"url":"http://test.127.0.0.1:{port}","cert_fingerprint":"","token":""}}"#,
         );
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

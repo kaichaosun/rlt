@@ -9,6 +9,15 @@ Localtunnel exposes your localhost endpoint to the world, user cases are:
 - multiple devices access to single data store
 - peer to peer connection, workaround for NAT hole punching.
 
+## Encrypted tunnel
+
+Connections between the client and the server's tunnel ports use TLS 1.3.
+The server creates a self-signed certificate at start and sends its SHA-256
+fingerprint and a per-tunnel token in the registration response. The client
+accepts only that certificate and sends the token first; connections without
+it never get proxied traffic. Serve the API over HTTPS so these values cannot be
+replaced on the way. Clients and servers must be upgraded together.
+
 ## Client Usage
 
 Known issue: *the public proxy server is down, please setup your own server.*
