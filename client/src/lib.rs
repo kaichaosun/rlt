@@ -350,20 +350,19 @@ async fn tunnel_one_connection(
     // was first opened — otherwise an idle tunnel that drops would report a huge
     // downtime on the very first failure and re-register on a momentary blip.
     health.record_success();
-    if let Err(err) = proxy_result {
-        log::error!("Proxy error: {:?}", err);
-        sleep(Duration::from_secs(10)).await;
+    match proxy_result {
+        Ok(true) => {}
+        Ok(false) => sleep(Duration::from_secs(1)).await,
+        Err(err) => log::error!("Proxy error: {:?}", err),
     }
 }
 
+/// Returns `false` if the remote closed the socket before sending a request.
 async fn proxy_through(
     mut remote_stream: TcpStream,
     local_host: &str,
     local_port: u16,
-) -> Result<()> {
-    log::debug!("Connecting to local: {}:{}", local_host, local_port);
-    let mut local_stream = TcpStream::connect(format!("{local_host}:{local_port}")).await?;
-
+) -> Result<bool> {
     let ka = TcpKeepalive::new()
         .with_time(TCP_KEEPALIVE_TIME)
         .with_interval(TCP_KEEPALIVE_INTERVAL);
@@ -372,8 +371,19 @@ async fn proxy_through(
     let sf = SockRef::from(&remote_stream);
     sf.set_tcp_keepalive(&ka)?;
 
+    // Connect to the local service only when a request arrives, so idle
+    // sockets do not hold connections that break when the service restarts.
+    let mut first_byte = [0u8; 1];
+    match remote_stream.peek(&mut first_byte).await {
+        Ok(0) | Err(_) => return Ok(false),
+        Ok(_) => {}
+    }
+
+    log::debug!("Connecting to local: {}:{}", local_host, local_port);
+    let mut local_stream = TcpStream::connect(format!("{local_host}:{local_port}")).await?;
+
     io::copy_bidirectional(&mut remote_stream, &mut local_stream).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn get_tunnel_endpoint(
@@ -420,6 +430,8 @@ async fn get_tunnel_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     // A connection that was alive while the tunnel sat idle, then dropped, must
     // not be reported as a long outage: refreshing health when the connection
@@ -455,5 +467,51 @@ mod tests {
         let down = health.record_failure();
         assert!(down >= Duration::from_millis(200), "downtime was {down:?}");
         assert!(rx.try_recv().is_ok(), "should request re-registration");
+    }
+
+    #[tokio::test]
+    async fn idle_socket_closed_by_remote_skips_local_service() {
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = local.local_addr().unwrap().port();
+
+        let client = TcpStream::connect(remote.local_addr().unwrap())
+            .await
+            .unwrap();
+        drop(remote.accept().await.unwrap());
+
+        let served = proxy_through(client, LOCAL_HOST, local_port).await.unwrap();
+        assert!(!served);
+        assert!(timeout(Duration::from_millis(100), local.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn request_reaches_local_service_started_after_socket_was_opened() {
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let client = TcpStream::connect(remote.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server_side, _) = remote.accept().await.unwrap();
+        tokio::spawn(proxy_through(client, LOCAL_HOST, local_port));
+
+        let local = TcpListener::bind((LOCAL_HOST, local_port)).await.unwrap();
+        server_side.write_all(b"ping").await.unwrap();
+
+        let (mut conn, _) = timeout(Duration::from_secs(5), local.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
     }
 }
