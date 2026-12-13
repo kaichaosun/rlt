@@ -73,6 +73,7 @@ let config = ServerConfig {
     proxy_port: 3001,
     require_auth: false,
     bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    tunnel_ports: None,
 };
 
 start(config).await?

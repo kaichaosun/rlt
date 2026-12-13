@@ -8,6 +8,7 @@ extern crate lazy_static;
 use std::time::Duration;
 use std::{
     net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
     sync::Arc,
 };
 
@@ -52,6 +53,10 @@ pub struct ServerConfig {
     /// the only thing that should reach them. The per-tunnel endpoint
     /// ports are unaffected and always listen on all interfaces.
     pub bind: IpAddr,
+    /// Ports the per-tunnel endpoints listen on. `None` lets the OS pick any
+    /// free port. Set a range to publish these ports from a container or open
+    /// them in a firewall.
+    pub tunnel_ports: Option<RangeInclusive<u16>>,
 }
 
 /// Start the proxy use low level api from hyper.
@@ -65,6 +70,7 @@ pub async fn start(config: ServerConfig) -> Result<()> {
         proxy_port,
         require_auth,
         bind,
+        tunnel_ports,
     } = config;
     log::info!("Api server listens at {} {} on {}", &domain, api_port, bind);
     log::info!(
@@ -77,7 +83,7 @@ pub async fn start(config: ServerConfig) -> Result<()> {
         require_auth
     );
 
-    let manager = Arc::new(Mutex::new(ClientManager::new(max_sockets)));
+    let manager = Arc::new(Mutex::new(ClientManager::new(max_sockets, tunnel_ports)));
     let api_state = web::Data::new(State {
         manager: manager.clone(),
         max_sockets,

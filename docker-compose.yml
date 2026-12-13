@@ -1,0 +1,14 @@
+services:
+  localtunnel:
+    build: .
+    restart: always
+    command: >
+      localtunnel server
+      --domain proxy.your-domain.com
+      --port 3000
+      --proxy-port 3001
+      --tunnel-ports 4000-4099
+    ports:
+      - "3000:3000"
+      - "3001:3001"
+      - "4000-4099:4000-4099"
