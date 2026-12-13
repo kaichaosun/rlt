@@ -47,7 +47,7 @@ enum Command {
         /// The port to accept initialize proxy endpoint.
         #[clap(short, long, default_value = "3000")]
         port: u16,
-        /// The flag to indicate proxy over https.
+        /// Return https:// tunnel URLs. TLS itself is handled by a reverse proxy in front of the server.
         #[clap(long)]
         secure: bool,
         /// Maximum number of tcp sockets each client to establish at one time.

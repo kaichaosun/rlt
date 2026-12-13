@@ -55,6 +55,19 @@ Use in CLI:
 localtunnel server --domain your-domain.com --port 3000 --proxy-port 3001 --secure
 ```
 
+The server itself speaks plain HTTP only: `--port` (3000) is where clients
+register, `--proxy-port` (3001) is where visitors' requests arrive. For HTTPS,
+put a reverse proxy such as Caddy in front of both ports, see
+[docs/proxy-service.md](docs/proxy-service.md). Clients then connect through it,
+with no `:3000` in the address:
+
+```shell
+localtunnel client --host https://your-domain.com --subdomain demo --port 8080
+```
+
+`--secure` does not turn on TLS: it only makes the server return `https://`
+tunnel URLs, because visitors come through the proxy.
+
 Use as a Rust library,
 
 ```shell

@@ -113,6 +113,8 @@ caddy stop
 caddy start
 ```
 
+Clients now use `--host https://proxy.your-domain.com`, without a port.
+
 Make new caddyfile the default config of caddy.service,
 
 ```shell
