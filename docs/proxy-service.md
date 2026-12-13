@@ -44,6 +44,7 @@ sudo apt install libssl-dev
 Each tunnel gets its own port that the client connects to. Pass `--tunnel-ports`
 so these ports come from a fixed range that can be published from the container.
 The range size is the maximum number of tunnels at once.
+Without `--tunnel-ports`, use `network_mode: host`.
 
 Edit the domain in `docker-compose.yml`, then start it,
 
